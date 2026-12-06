@@ -62,22 +62,61 @@ def fmt_local(s: str | None) -> str:
     return local.strftime(f"%d.%m.%Y %H:%M (UTC{sign}{TZ_OFFSET_HOURS})")
 
 
-def gh_get(path: str, accept: str = "application/vnd.github+json"):
+def gh_get(path: str, accept: str = "application/vnd.github+json", allow_anon_fallback: bool = True):
     url = f"{API_BASE}{path}"
-    headers = {
+    base_headers = {
         "Accept": accept,
         "User-Agent": f"github-star-fork-notifier/{GITHUB_USER}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    attempts = []
     if GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-    req = urllib.request.Request(url, headers=headers)
+        auth_headers = dict(base_headers)
+        auth_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+        attempts.append(auth_headers)
+    if not GITHUB_TOKEN or allow_anon_fallback:
+        attempts.append(base_headers)
+
+    last_err: Exception | None = None
+    for idx, headers in enumerate(attempts):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:300]
+            last_err = RuntimeError(f"GitHub API {e.code} on {path}: {body}")
+            # Repo-scoped GITHUB_TOKEN returns 403 on other public repos; retry unauthenticated.
+            if e.code == 403 and idx == 0 and len(attempts) > 1:
+                continue
+            raise last_err from e
+    raise last_err or RuntimeError(f"GitHub API request failed on {path}")
+
+
+def list_recent_public_events(user: str) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    """Return recent WatchEvent (star) and ForkEvent items for repos owned by user."""
+    star_ev: dict[str, list[dict]] = {}
+    fork_ev: dict[str, list[dict]] = {}
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"GitHub API {e.code} on {path}: {body}") from e
+        items = gh_get(f"/users/{urllib.parse.quote(user)}/received_events/public?per_page=100")
+    except Exception as e:
+        print(f"Warning: received_events/public unavailable ({e}); falling back to counts only.")
+        return star_ev, fork_ev
+
+    prefix = f"{user.lower()}/"
+    for ev in items:
+        repo_full = (ev.get("repo") or {}).get("name") or ""
+        if not repo_full.lower().startswith(prefix):
+            continue
+        repo_name = repo_full.split("/", 1)[1]
+        if repo_name.lower() in EXCLUDED_REPOS:
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "WatchEvent":
+            star_ev.setdefault(repo_name, []).append(ev)
+        elif ev_type == "ForkEvent":
+            fork_ev.setdefault(repo_name, []).append(ev)
+    return star_ev, fork_ev
 
 
 def list_public_repos(user: str) -> list[dict]:
@@ -301,6 +340,7 @@ def main() -> int:
     prev_run_dt = parse_iso(state.get("last_run_at"))
 
     repos = list_public_repos(GITHUB_USER)
+    ev_stars_by_repo, ev_forks_by_repo = list_recent_public_events(GITHUB_USER)
     new_repos_state: dict = {}
     events: list[dict] = []
 
@@ -321,17 +361,62 @@ def main() -> int:
 
         seen_stars: list[str] = list((prev or {}).get("seen_stargazers") or [])
         seen_stars_set = set(seen_stars)
+        prev_last_starred_dt = parse_iso((prev or {}).get("last_starred_at"))
         last_starred_at_str = (prev or {}).get("last_starred_at")
-        last_starred_dt = parse_iso(last_starred_at_str)
+        last_starred_dt = prev_last_starred_dt
 
         seen_forks: list[str] = list((prev or {}).get("seen_forks") or [])
         seen_forks_set = set(seen_forks)
+        prev_last_forked_dt = parse_iso((prev or {}).get("last_forked_at"))
         last_forked_at_str = (prev or {}).get("last_forked_at")
-        last_forked_dt = parse_iso(last_forked_at_str)
+        last_forked_dt = prev_last_forked_dt
 
-        # Fetch stargazers when there are any stars.
-        if stars_count > 0:
-            stargazers = fetch_recent_stargazers(owner, name, stars_count)
+        repo_star_events = ev_stars_by_repo.get(name) or []
+        repo_fork_events = ev_forks_by_repo.get(name) or []
+        has_unseen_star_ev = any(
+            ((ev.get("actor") or {}).get("login") not in seen_stars_set)
+            and parse_iso(ev.get("created_at")) >= prev_last_starred_dt
+            for ev in repo_star_events
+        )
+        has_unseen_fork_ev = any(
+            ((((ev.get("payload") or {}).get("forkee") or {}).get("full_name") or "") not in seen_forks_set)
+            and parse_iso(ev.get("created_at")) >= prev_last_forked_dt
+            for ev in repo_fork_events
+        )
+
+        need_stars_fetch = stars_count > 0 and (
+            (not was_initialized)
+            or is_new_repo
+            or stars_count > int((prev or {}).get("stars") or 0)
+            or has_unseen_star_ev
+        )
+        need_forks_fetch = forks_count > 0 and (
+            (not was_initialized)
+            or is_new_repo
+            or forks_count > int((prev or {}).get("forks") or 0)
+            or has_unseen_fork_ev
+        )
+
+        # Fetch stargazers only when needed; fall back to received_events payload if rate-limited.
+        if need_stars_fetch:
+            stargazers: list[dict] = []
+            try:
+                stargazers = fetch_recent_stargazers(owner, name, stars_count)
+            except Exception as e:
+                print(f"Warning: stargazers fetch failed for {name} ({e}); using public events fallback.")
+                for ev in reversed(repo_star_events):
+                    actor = ev.get("actor") or {}
+                    if actor.get("login"):
+                        stargazers.append(
+                            {
+                                "starred_at": ev.get("created_at"),
+                                "user": {
+                                    "login": actor["login"],
+                                    "html_url": f"https://github.com/{actor['login']}",
+                                    "avatar_url": actor.get("avatar_url") or "",
+                                },
+                            }
+                        )
             for item in stargazers:
                 user = item.get("user") or {}
                 login = user.get("login")
@@ -344,12 +429,7 @@ def main() -> int:
                     last_starred_dt = starred_dt
 
                 if was_initialized and login not in seen_stars_set:
-                    # Guard against unstar-induced pagination shifts exposing older stars.
-                    is_fresh = (
-                        is_new_repo
-                        or starred_dt >= parse_iso((prev or {}).get("last_starred_at"))
-                        or starred_dt >= prev_run_dt
-                    )
+                    is_fresh = is_new_repo or starred_dt >= prev_last_starred_dt or starred_dt >= prev_run_dt
                     if is_fresh and not (IGNORE_SELF and login.lower() == GITHUB_USER.lower()):
                         events.append(
                             {
@@ -367,10 +447,29 @@ def main() -> int:
                     seen_stars.append(login)
                     seen_stars_set.add(login)
 
-        # Fetch forks when there are any forks.
-        if forks_count > 0:
-            forks = fetch_recent_forks(owner, name, forks_count)
-            # Process oldest-first so events arrive chronologically.
+        # Fetch forks only when needed; fall back to received_events payload if rate-limited.
+        if need_forks_fetch:
+            forks: list[dict] = []
+            try:
+                forks = fetch_recent_forks(owner, name, forks_count)
+            except Exception as e:
+                print(f"Warning: forks fetch failed for {name} ({e}); using public events fallback.")
+                for ev in repo_fork_events:
+                    actor = ev.get("actor") or {}
+                    forkee = (ev.get("payload") or {}).get("forkee") or {}
+                    if forkee.get("full_name") and actor.get("login"):
+                        forks.append(
+                            {
+                                "full_name": forkee["full_name"],
+                                "html_url": forkee.get("html_url") or f"https://github.com/{forkee['full_name']}",
+                                "created_at": forkee.get("created_at") or ev.get("created_at"),
+                                "owner": {
+                                    "login": actor["login"],
+                                    "html_url": f"https://github.com/{actor['login']}",
+                                    "avatar_url": actor.get("avatar_url") or "",
+                                },
+                            }
+                        )
             for fk in reversed(forks):
                 full_name = fk.get("full_name")
                 fk_owner = fk.get("owner") or {}
@@ -384,11 +483,7 @@ def main() -> int:
                     last_forked_dt = created_dt
 
                 if was_initialized and full_name not in seen_forks_set:
-                    is_fresh = (
-                        is_new_repo
-                        or created_dt >= parse_iso((prev or {}).get("last_forked_at"))
-                        or created_dt >= prev_run_dt
-                    )
+                    is_fresh = is_new_repo or created_dt >= prev_last_forked_dt or created_dt >= prev_run_dt
                     if is_fresh and not (IGNORE_SELF and login.lower() == GITHUB_USER.lower()):
                         events.append(
                             {
